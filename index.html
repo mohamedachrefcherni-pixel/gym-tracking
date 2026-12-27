@@ -14,6 +14,10 @@
   article { background:#fff; border-left:5px solid #0a9396; border-radius:12px; padding:14px; margin-top:14px }
   .warn { color:#b3261e; font-weight:700 }
   p { white-space:pre-line }
+  nav { display:flex; gap:6px; position:sticky; top:0; background:#eef6f8 }
+  .grid { display:grid; grid-template-columns:repeat(7,1fr); gap:3px; margin-top:10px; text-align:center }
+  .day { padding:6px 0; margin:0; white-space:pre-line; font-size:12px; background:#fff; color:#073b4c; min-height:46px }
+  .day.on, nav .on { outline:3px solid #ee9b00 }
 </style>
 <main id="app">Loading…</main>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
@@ -120,39 +124,98 @@ async function bests(selected, canEdit, reload) {
   return box;
 }
 
-async function team(me, selected = me.id) {
-  const people = await db.from('profiles').select('*').order('name');
-  const list = await db.from('workouts').select('*, logs(*), pain(*)').eq('athlete_id', selected).order('day', { ascending: false }).limit(20);
-  if (failed(people.error || list.error)) return;
-  const canEdit = selected === me.id || me.role === 'admin';
-  const reload = () => team(me, selected);
+let me, tab = 'Today', selected, month = today().slice(0, 7), picked = today();
+const h = (tag, text, props = {}) => el(tag, { textContent: text, ...props });
+const btn = (text, onclick) => h('button', text, { onclick });
+const fold = (title, ...kids) => el('details', {}, h('summary', title), ...kids);
+const card = (title, ...kids) => el('article', {}, h('h3', title), ...kids);
+const TYPES = ['gym', 'pool', 'run', 'recovery'];
+const select = values => el('select', {}, ...values.map(v => h('option', v, { value: v })));
+async function rows(query) { const { data, error } = await query; failed(error); return data || []; }
+async function write(query) { const { error } = await query; if (!failed(error)) render(); }
+const workoutsOf = id => db.from('workouts').select('*, logs(*), pain(*)').eq('athlete_id', id);
+const canEdit = () => selected === me.id || me.role === 'admin';
+const sessionCard = w => { const c = workoutCard(w, canEdit(), render);
+  c.querySelector('h3').textContent = `${w.day} · ${w.type}${w.distance_m ? ' · ' + w.distance_m + ' m' : ''}`; return c; };
 
-  const who = el('select', { onchange: () => team(me, who.value) },
-    ...people.data.map(p => el('option', { value: p.id, textContent: p.id === me.id ? p.name + ' (me)' : p.name })));
-  who.value = selected;
-  app.replaceChildren(el('h1', { textContent: 'Team' }), who);
-  app.append(await bests(selected, canEdit, reload));
+function addForm(day) {
+  const type = select(TYPES), date = el('input', { type: 'date', value: day });
+  const dist = el('input', { type: 'number', placeholder: 'Distance in metres (pool or run)' });
+  const text = el('textarea', { placeholder: 'Sets, reps, times…', rows: 5 });
+  return fold('Plan a session', type, date, dist, text, btn('Add session', () => text.value.trim() &&
+    write(db.from('workouts').insert({ athlete_id: selected, day: date.value, type: type.value, distance_m: dist.value || null, details: text.value }))));
+}
 
-  if (canEdit) {
-    const day = el('input', { type: 'date', value: today() });
-    const details = el('textarea', { placeholder: 'Workout', rows: 5 });
-    const add = el('button', { textContent: 'Add workout', onclick: async () => {
-      if (!details.value.trim()) return;
-      const { error } = await db.from('workouts').insert({ athlete_id: selected, day: day.value, details: details.value });
-      if (!failed(error)) reload();
-    } });
-    app.append(el('details', {}, el('summary', { textContent: 'New workout' }), day, details, add));
+async function todayView() {
+  const t = today();
+  const d = (await rows(db.from('daily').select('*').eq('athlete_id', me.id).eq('day', t)))[0] || { water_ml: 0, weight_kg: null };
+  const save = change => write(db.from('daily').upsert({ athlete_id: me.id, day: t, water_ml: d.water_ml, weight_kg: d.weight_kg, ...change }));
+  const weight = el('input', { type: 'number', step: '0.1', placeholder: 'Body weight (kg)', value: d.weight_kg ?? '' });
+  const phase = (await rows(db.from('phases').select('*').lte('start_day', t).gte('end_day', t)))[0];
+  const list = await rows(workoutsOf(me.id).eq('day', t));
+  return [h('p', phase ? `Phase: ${phase.name} (until ${phase.end_day})\n${phase.focus || ''}` : 'No phase set for today.'),
+    card(`Water: ${d.water_ml / 1000} L`, btn('+ 250 ml', () => save({ water_ml: d.water_ml + 250 })),
+      btn('− 250 ml', () => save({ water_ml: Math.max(0, d.water_ml - 250) }))),
+    card('Weight (only you see this)', weight, btn('Save weight', () => weight.value && save({ weight_kg: +weight.value }))),
+    ...(list.length ? list.map(sessionCard) : [h('p', 'No session planned today.')]), addForm(t)];
+}
+
+async function calendarView() {
+  const [y, m] = month.split('-').map(Number), days = new Date(y, m, 0).getDate();
+  const list = await rows(workoutsOf(selected).gte('day', month + '-01').lte('day', `${month}-${days}`));
+  const phases = await rows(db.from('phases').select('*').order('start_day'));
+  const pick = el('input', { type: 'month', value: month, onchange: () => { month = pick.value || month; picked = month + '-01'; render(); } });
+  const grid = el('div', { className: 'grid' }, ...['Mo','Tu','We','Th','Fr','Sa','Su'].map(x => h('b', x)));
+  for (let i = 0; i < (new Date(y, m - 1, 1).getDay() + 6) % 7; i++) grid.append(el('span'));
+  for (let n = 1; n <= days; n++) {
+    const day = `${month}-${String(n).padStart(2, '0')}`;
+    const marks = list.filter(w => w.day === day).map(w => ({ gym: 'G', pool: 'P', run: 'R', recovery: 'Rc' })[w.type]).join(' ');
+    grid.append(h('button', `${n}\n${marks}`, { className: day === picked ? 'day on' : 'day', onclick: () => { picked = day; render(); } }));
   }
-  app.append(...list.data.map(w => workoutCard(w, canEdit, reload)));
-  if (!list.data.length) app.append(el('p', { textContent: 'No workouts yet.' }));
-  app.append(el('button', { textContent: 'Sign out', onclick: async () => { await db.auth.signOut(); login(); } }));
+  const name = el('input', { placeholder: 'Phase name, e.g. Base' }), from = el('input', { type: 'date' }), to = el('input', { type: 'date' });
+  const focus = el('textarea', { placeholder: 'Focus of this phase' });
+  const plan = card('Season phases', ...phases.map(p => el('p', {}, `${p.name}: ${p.start_day} to ${p.end_day}\n${p.focus || ''}`,
+    ...(me.role === 'admin' ? [btn('Delete phase', () => confirm('Delete phase?') && write(db.from('phases').delete().eq('id', p.id)))] : []))));
+  if (me.role === 'admin') plan.append(fold('New phase', name, from, to, focus, btn('Add phase', () =>
+    write(db.from('phases').insert({ name: name.value, start_day: from.value, end_day: to.value, focus: focus.value })))));
+  return [pick, grid, h('h3', picked), ...list.filter(w => w.day === picked).map(sessionCard), ...(canEdit() ? [addForm(picked)] : []), plan];
+}
+
+async function progressView() {
+  const since = new Date(Date.now() - 27 * 864e5).toISOString().slice(0, 10);
+  const list = await rows(workoutsOf(selected).gte('day', since).lte('day', today()));
+  const done = list.filter(w => ['done', 'partly'].includes(one(w.logs)?.status));
+  const metres = done.filter(w => w.type === 'pool').reduce((n, w) => n + (w.distance_m || 0), 0);
+  const out = [card('Last 28 days', h('p', `${done.length} of ${list.length} planned sessions trained\n` +
+    TYPES.map(t => `${t}: ${done.filter(w => w.type === t).length}`).join('\n') + `\nPool distance planned in trained sessions: ${metres} m`)),
+    await bests(selected, canEdit(), render)];
+  if (selected === me.id) {
+    const log = await rows(db.from('daily').select('*').eq('athlete_id', me.id).gte('day', since).order('day', { ascending: false }));
+    out.push(card('Water and weight (private)', ...log.map(d => h('p', `${d.day}: ${d.water_ml / 1000} L${d.weight_kg ? ', ' + d.weight_kg + ' kg' : ''}`))));
+  }
+  return out;
+}
+
+async function render() {
+  const people = await rows(db.from('profiles').select('*').order('name'));
+  const views = { Today: todayView, Calendar: calendarView, Progress: progressView };
+  if (tab === 'Today') selected = me.id;
+  const body = await views[tab]();
+  const who = el('select', { onchange: () => { selected = who.value; render(); } },
+    ...people.map(p => h('option', p.id === me.id ? p.name + ' (me)' : p.name, { value: p.id })));
+  who.value = selected;
+  const nav = el('nav', {}, ...Object.keys(views).map(v => h('button', v, { className: v === tab ? 'on' : '', onclick: () => { tab = v; render(); } })));
+  app.replaceChildren(nav, h('h1', tab === 'Today' ? 'Hi ' + me.name : tab), ...(tab === 'Today' ? [] : [who]), ...body,
+    btn('Sign out', async () => { await db.auth.signOut(); login(); }));
 }
 
 async function start() {
   const { data: { session } } = await db.auth.getSession();
   if (!session) return login();
-  const { data: me, error } = await db.from('profiles').select('*').eq('id', session.user.id).single();
-  if (!failed(error)) team(me);
+  const { data, error } = await db.from('profiles').select('*').eq('id', session.user.id).single();
+  if (failed(error)) return;
+  me = data; selected = me.id; tab = 'Today';
+  render();
 }
 start();
 </script>
