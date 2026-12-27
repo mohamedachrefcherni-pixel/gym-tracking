@@ -8,19 +8,37 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <style>
-  body { margin:0 auto; max-width:520px; padding:20px; font-family:system-ui,sans-serif; background:#eef6f8; color:#073b4c }
-  input,textarea,select,button { box-sizing:border-box; width:100%; margin-top:8px; padding:12px; font:inherit; border-radius:8px; border:1px solid #9fc3cd; background:#fff; color:#073b4c }
-  button { background:#076d77; color:#fff; border:0; font-weight:700 }
-  article { background:#fff; border-left:5px solid #0a9396; border-radius:12px; padding:14px; margin-top:14px }
-  .warn { color:#b3261e; font-weight:700 }
+  :root { --grad:linear-gradient(45deg,#f58529,#dd2a7b,#8134af) }
+  body { margin:0 auto; max-width:520px; padding:0 14px 90px; font-family:system-ui,sans-serif; background:#fafafa; color:#171717 }
+  h1 { font-size:24px; margin:14px 0 8px }
+  input,textarea,select,button { box-sizing:border-box; width:100%; margin-top:8px; padding:12px; font:inherit; border-radius:12px; border:1px solid #ddd; background:#fff; color:#171717 }
+  button { background:var(--grad); color:#fff; border:0; font-weight:600; transition:transform .12s }
+  button:active { transform:scale(.95) }
+  article { background:#fff; border:1px solid #e7e7e7; border-radius:18px; padding:14px; margin-top:14px; animation:up .3s ease both }
+  article h3 { margin:0 }
+  summary { padding:8px 0; font-weight:600; cursor:pointer }
   p { white-space:pre-line }
-  nav { display:flex; gap:6px; position:sticky; top:0; background:#eef6f8 }
+  .warn { color:#c13515; font-weight:700 }
+  nav { position:fixed; bottom:0; left:0; right:0; display:flex; justify-content:center; gap:4px; background:#fff; border-top:1px solid #e7e7e7; padding:4px 8px calc(8px + env(safe-area-inset-bottom)); z-index:2 }
+  nav button { max-width:120px; background:none; color:#888; font-size:13px; padding:8px 0 }
+  nav .on { color:#171717; border-top:3px solid #dd2a7b; border-radius:0 }
+  .stories { display:flex; gap:12px; overflow-x:auto; padding:4px 0 }
+  .story { flex:0 0 64px; background:none; color:#171717; padding:0; font-size:12px; font-weight:400 }
+  .story i { display:grid; place-items:center; width:58px; height:58px; margin:auto; border-radius:50%; background:#eee; font-style:normal; font-size:22px; border:3px solid #ddd }
+  .story.on i { border:3px solid transparent; background:linear-gradient(#fff,#fff) padding-box, var(--grad) border-box }
   .grid { display:grid; grid-template-columns:repeat(7,1fr); gap:3px; margin-top:10px; text-align:center }
-  .day { padding:6px 0; margin:0; white-space:pre-line; font-size:12px; background:#fff; color:#073b4c; min-height:46px }
-  .day.on, nav .on { outline:3px solid #ee9b00 }
+  .day { padding:6px 0; margin:0; white-space:pre-line; font-size:12px; background:#fff; color:#171717; min-height:46px }
+  .day.on { outline:3px solid #dd2a7b }
+  .msgs { display:flex; flex-direction:column; gap:6px; height:52vh; overflow-y:auto; margin-top:10px }
+  .msg { align-self:flex-start; max-width:80%; background:#eee; border-radius:18px; padding:8px 12px; white-space:pre-wrap; overflow-wrap:anywhere; animation:up .25s ease both }
+  .msg.mine { align-self:flex-end; background:var(--grad); color:#fff }
+  .msg small { display:block; opacity:.75; font-size:11px }
+  @keyframes up { from { opacity:0; transform:translateY(12px) } }
+  @media (prefers-reduced-motion:reduce) { * { animation:none!important; transition:none!important } }
 </style>
 <main id="app">Loading…</main>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 <script>
 // Paste your Supabase project URL and anon key
 const db = supabase.createClient('https://bgmfosspzmtuiqttycef.supabase.co', 'sb_publishable_CFAjOwYXDdbc0YaBu5N0dQ_tMvBckQu');
@@ -196,17 +214,85 @@ async function progressView() {
   return out;
 }
 
+const avatar = (label, on, onclick) => el('button', { className: on ? 'story on' : 'story', onclick }, h('i', label[0].toUpperCase()), label);
+
+let chatWith = null, refreshChat = () => {}, live;
+async function chatView(people) {
+  const names = Object.fromEntries(people.map(p => [p.id, p.name]));
+  const list = el('div', { className: 'msgs' });
+  refreshChat = async () => {
+    const to = chatWith;
+    let q = db.from('messages').select('*').order('id', { ascending: false }).limit(100);
+    q = to ? q.or(`and(sender.eq.${me.id},recipient.eq.${to}),and(sender.eq.${to},recipient.eq.${me.id})`) : q.is('recipient', null);
+    const data = await rows(q);
+    list.replaceChildren(...data.reverse().map(m => el('div', { className: m.sender === me.id ? 'msg mine' : 'msg' },
+      h('small', `${names[m.sender] || '?'} · ${new Date(m.sent_at).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}`), m.body)));
+    list.scrollTop = list.scrollHeight;
+  };
+  live ||= db.channel('chat').on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, () => refreshChat()).subscribe();
+  const text = el('input', { placeholder: 'Message…', maxLength: 2000 });
+  const send = async () => {
+    const body = text.value.trim();
+    if (!body) return;
+    text.value = '';
+    const { error } = await db.from('messages').insert({ recipient: chatWith, body });
+    if (failed(error)) text.value = body; else refreshChat();
+  };
+  text.onkeydown = e => { if (e.key === 'Enter') send(); };
+  const open = id => { chatWith = id; render(); };
+  const rooms = el('div', { className: 'stories' }, avatar('Team', !chatWith, () => open(null)),
+    ...people.filter(p => p.id !== me.id).map(p => avatar(p.name, chatWith === p.id, () => open(p.id))));
+  setTimeout(refreshChat);
+  return [rooms, list, text, btn('Send', send)];
+}
+
+// spreadsheet columns: date, type, distance, workout, name (name is optional)
+function toDay(v) {
+  if (v instanceof Date) return new Date(v.getTime() + 12 * 36e5).toISOString().slice(0, 10);
+  const x = String(v).trim(), f = x.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  const d = f ? `${f[3]}-${f[2].padStart(2, '0')}-${f[1].padStart(2, '0')}` : x;
+  return /^\d{4}-\d{2}-\d{2}$/.test(d) && !isNaN(Date.parse(d)) && new Date(d).toISOString().startsWith(d) ? d : null;
+}
+
+function importBox(people) {
+  const file = el('input', { type: 'file', accept: '.xlsx,.xls,.csv' });
+  file.onchange = async () => {
+    try {
+      const book = XLSX.read(await file.files[0].arrayBuffer(), { cellDates: true, raw: true, codepage: 65001 });
+      const sheet = XLSX.utils.sheet_to_json(book.Sheets[book.SheetNames[0]], { defval: '' });
+      const bad = [], add = [];
+      sheet.forEach((row, i) => {
+        const r = Object.fromEntries(Object.entries(row).map(([k, v]) => [k.trim().toLowerCase(), v]));
+        const day = toDay(r.date), type = String(r.type || 'gym').trim().toLowerCase(), details = String(r.workout || '').trim();
+        const name = String(r.name || '').trim().toLowerCase();
+        const who = name ? people.find(p => p.name.toLowerCase() === name)?.id : selected;
+        const distance = r.distance === '' || r.distance == null ? null : Number(r.distance);
+        if (!day || !TYPES.includes(type) || !details || !who || (who !== me.id && me.role !== 'admin') || (distance !== null && !(Number.isInteger(distance) && distance >= 0))) bad.push(i + 2);
+        else add.push({ athlete_id: who, day, type, distance_m: distance, details });
+      });
+      if (bad.length) return alert('Nothing imported. Check rows: ' + bad.slice(0, 15).join(', '));
+      if (!add.length) return alert('No rows found.');
+      if (confirm(`Add ${add.length} sessions? Importing the same file twice adds them twice.`)) write(db.from('workouts').insert(add));
+    } catch (e) { alert('Could not read this file: ' + e.message); }
+  };
+  const template = h('a', 'Download a template', { download: 'plan.csv',
+    href: 'data:text/csv;charset=utf-8,' + encodeURIComponent('date,type,distance,workout,name\n2027-01-04,pool,2000,"Warm-up 400, 8x50 sprint",\n2027-01-05,gym,,Squat 3x8,') });
+  return fold('Import from Excel or Sheets', h('p', 'Columns: date, type (gym, pool, run, recovery), distance, workout, name.\nFrom Google Sheets: File > Download > .xlsx'), template, file);
+}
+
 async function render() {
   const people = await rows(db.from('profiles').select('*').order('name'));
-  const views = { Today: todayView, Calendar: calendarView, Progress: progressView };
+  const views = { Today: todayView, Calendar: calendarView, Chat: chatView, Progress: progressView };
   if (tab === 'Today') selected = me.id;
-  const body = await views[tab]();
-  const who = el('select', { onchange: () => { selected = who.value; render(); } },
-    ...people.map(p => h('option', p.id === me.id ? p.name + ' (me)' : p.name, { value: p.id })));
-  who.value = selected;
+  const current = tab, content = await views[current](people);
+  if (current !== tab) return;
+  const stories = el('div', { className: 'stories' }, ...people.map(p =>
+    avatar(p.name, p.id === selected, () => { selected = p.id; render(); })));
   const nav = el('nav', {}, ...Object.keys(views).map(v => h('button', v, { className: v === tab ? 'on' : '', onclick: () => { tab = v; render(); } })));
-  app.replaceChildren(nav, h('h1', tab === 'Today' ? 'Hi ' + me.name : tab), ...(tab === 'Today' ? [] : [who]), ...body,
-    btn('Sign out', async () => { await db.auth.signOut(); login(); }));
+  app.replaceChildren(nav, h('h1', tab === 'Today' ? 'Hi ' + me.name : tab),
+    ...(tab === 'Calendar' || tab === 'Progress' ? [stories] : []), ...content);
+  if (current === 'Calendar' && canEdit()) app.append(importBox(people));
+  if (current === 'Progress') app.append(btn('Sign out', async () => { await db.auth.signOut(); location.reload(); }));
 }
 
 async function start() {
