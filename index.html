@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#076d77">
+<link rel="manifest" href="manifest.json">
+<title>Training</title>
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<style>
+  body { margin:0 auto; max-width:520px; padding:20px; font-family:system-ui,sans-serif; background:#eef6f8; color:#073b4c }
+  input,textarea,select,button { box-sizing:border-box; width:100%; margin-top:8px; padding:12px; font:inherit; border-radius:8px; border:1px solid #9fc3cd; background:#fff; color:#073b4c }
+  button { background:#076d77; color:#fff; border:0; font-weight:700 }
+  article { background:#fff; border-left:5px solid #0a9396; border-radius:12px; padding:14px; margin-top:14px }
+  .warn { color:#b3261e; font-weight:700 }
+  p { white-space:pre-line }
+</style>
+<main id="app">Loading…</main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script>
+// Paste your Supabase project URL and anon key
+const db = supabase.createClient('https://bgmfosspzmtuiqttycef.supabase.co', 'sb_publishable_CFAjOwYXDdbc0YaBu5N0dQ_tMvBckQu');
+const DOMAIN = '@team.example.com';
+const app = document.getElementById('app');
+const today = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+
+// all text is added as text, never as HTML
+function el(tag, props = {}, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids);
+  return e;
+}
+const one = x => [].concat(x || [])[0];
+const failed = error => { if (error) alert(error.message); return !!error; };
+
+function login() {
+  const name = el('input', { placeholder: 'Your name', autocapitalize: 'none' });
+  const pass = el('input', { placeholder: 'Password', type: 'password' });
+  const go = el('button', { textContent: 'Sign in', onclick: async () => {
+    const { error } = await db.auth.signInWithPassword({ email: name.value.trim().toLowerCase() + DOMAIN, password: pass.value });
+    if (!failed(error)) start();
+  } });
+  app.replaceChildren(el('h1', { textContent: 'Sign in' }), name, pass, go);
+}
+
+function workoutCard(w, canEdit, reload) {
+  const log = one(w.logs), hurt = one(w.pain)?.note || '';
+  const card = el('article', {}, el('h3', { textContent: w.day }), el('p', { textContent: w.details }),
+    el('p', { textContent: log ? `${log.status}, effort ${log.effort ?? '-'}\n${log.weights || ''}` : 'Not logged yet' }));
+  if (hurt) card.append(el('p', { className: 'warn', textContent: 'Pain: ' + hurt }));
+  if (!canEdit) return card;
+
+  const status = el('select', {}, ...['done', 'partly', 'skipped'].map(v => el('option', { value: v, textContent: v })));
+  status.value = log?.status || 'done';
+  const weights = el('textarea', { placeholder: 'Weights, e.g. squat 30 kg 3x8', value: log?.weights || '' });
+  const effort = el('input', { placeholder: 'Effort 1-10', type: 'number', min: 1, max: 10, value: log?.effort || '' });
+  const pain = el('input', { placeholder: 'Any pain? (only you and admin see this)', value: hurt });
+  const save = el('button', { textContent: 'Save result', onclick: async () => {
+    const skipped = status.value === 'skipped', n = Number(effort.value), note = pain.value.trim();
+    if (!skipped && !(Number.isInteger(n) && n >= 1 && n <= 10)) return alert('Effort: enter 1 to 10.');
+    const a = await db.from('logs').upsert({ workout_id: w.id, status: status.value, weights: weights.value, effort: skipped ? null : n });
+    if (failed(a.error)) return;
+    const b = note ? await db.from('pain').upsert({ workout_id: w.id, note }) : await db.from('pain').delete().eq('workout_id', w.id);
+    if (failed(b.error)) return;
+    if (note) alert('Stop if it hurts, and tell your admin and an adult now.');
+    reload();
+  } });
+
+  const day = el('input', { type: 'date', value: w.day });
+  const details = el('textarea', { value: w.details, rows: 5 });
+  const change = el('button', { textContent: 'Save workout', onclick: async () => {
+    const { error } = await db.from('workouts').update({ day: day.value, details: details.value }).eq('id', w.id);
+    if (!failed(error)) reload();
+  } });
+  const remove = el('button', { textContent: 'Delete workout', onclick: async () => {
+    if (!confirm('Delete this workout and its result?')) return;
+    const { error } = await db.from('workouts').delete().eq('id', w.id);
+    if (!failed(error)) reload();
+  } });
+
+  card.append(el('details', {}, el('summary', { textContent: 'Log result' }), status, weights, effort, pain, save),
+    el('details', {}, el('summary', { textContent: 'Change workout' }), day, details, change, remove));
+  return card;
+}
+
+async function bests(selected, canEdit, reload) {
+  const { data, error } = await db.from('records').select('*').eq('athlete_id', selected).order('day', { ascending: false });
+  if (failed(error)) return el('p');
+  const groups = {};
+  data.forEach(r => (groups[r.exercise.trim().toLowerCase() + ' (' + r.kind + ')'] ||= []).push(r));
+  const box = el('article', {}, el('h3', { textContent: 'Personal bests' }));
+  for (const [title, rows] of Object.entries(groups)) {
+    // heavier is better for kg, lower is better for seconds
+    const best = rows.reduce((a, b) => (b.kind === 'kg' ? +b.value > +a.value : +b.value < +a.value) ? b : a);
+    const hist = el('details', {}, el('summary', { textContent: `${title}: ${best.value} on ${best.day}` }));
+    rows.forEach(r => {
+      hist.append(el('p', { textContent: `${r.day}: ${r.value} ${r.note || ''}` }));
+      if (canEdit) hist.append(el('button', { textContent: 'Delete entry', onclick: async () => {
+        if (!confirm('Delete this entry?')) return;
+        const { error } = await db.from('records').delete().eq('id', r.id);
+        if (!failed(error)) reload();
+      } }));
+    });
+    box.append(hist);
+  }
+  if (!data.length) box.append(el('p', { textContent: 'None yet.' }));
+  if (canEdit) {
+    const exercise = el('input', { placeholder: 'Squat, 50 m free…' });
+    const kind = el('select', {}, el('option', { value: 'kg', textContent: 'Weight (kg)' }), el('option', { value: 'seconds', textContent: 'Time (seconds)' }));
+    const value = el('input', { type: 'number', step: '0.01', placeholder: 'Result' });
+    const day = el('input', { type: 'date', value: today() });
+    const note = el('input', { placeholder: 'Note, e.g. 3 reps, 25 m pool' });
+    const add = el('button', { textContent: 'Save', onclick: async () => {
+      if (!exercise.value.trim() || !(+value.value > 0)) return alert('Enter the exercise and the result.');
+      const { error } = await db.from('records').insert({ athlete_id: selected, exercise: exercise.value.trim(), kind: kind.value, value: +value.value, day: day.value, note: note.value });
+      if (!failed(error)) reload();
+    } });
+    box.append(el('details', {}, el('summary', { textContent: 'Add a result' }), exercise, kind, value, day, note, add));
+  }
+  return box;
+}
+
+async function team(me, selected = me.id) {
+  const people = await db.from('profiles').select('*').order('name');
+  const list = await db.from('workouts').select('*, logs(*), pain(*)').eq('athlete_id', selected).order('day', { ascending: false }).limit(20);
+  if (failed(people.error || list.error)) return;
+  const canEdit = selected === me.id || me.role === 'admin';
+  const reload = () => team(me, selected);
+
+  const who = el('select', { onchange: () => team(me, who.value) },
+    ...people.data.map(p => el('option', { value: p.id, textContent: p.id === me.id ? p.name + ' (me)' : p.name })));
+  who.value = selected;
+  app.replaceChildren(el('h1', { textContent: 'Team' }), who);
+  app.append(await bests(selected, canEdit, reload));
+
+  if (canEdit) {
+    const day = el('input', { type: 'date', value: today() });
+    const details = el('textarea', { placeholder: 'Workout', rows: 5 });
+    const add = el('button', { textContent: 'Add workout', onclick: async () => {
+      if (!details.value.trim()) return;
+      const { error } = await db.from('workouts').insert({ athlete_id: selected, day: day.value, details: details.value });
+      if (!failed(error)) reload();
+    } });
+    app.append(el('details', {}, el('summary', { textContent: 'New workout' }), day, details, add));
+  }
+  app.append(...list.data.map(w => workoutCard(w, canEdit, reload)));
+  if (!list.data.length) app.append(el('p', { textContent: 'No workouts yet.' }));
+  app.append(el('button', { textContent: 'Sign out', onclick: async () => { await db.auth.signOut(); login(); } }));
+}
+
+async function start() {
+  const { data: { session } } = await db.auth.getSession();
+  if (!session) return login();
+  const { data: me, error } = await db.from('profiles').select('*').eq('id', session.user.id).single();
+  if (!failed(error)) team(me);
+}
+start();
+</script>
+</html>
